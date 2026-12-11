@@ -1,7 +1,9 @@
 {
-  "model_name": "SVM",
-  "cv_auc": 0.9499238485437089,
+  "model_name": "XGBoost M4",
+  "cv_auc": 0.9654,
   "feature_names": [
+    "Age",
+    "Sex_male",
     "TB-MEAN",
     "Per-all",
     "TB-Cr",
@@ -30,16 +32,6 @@
     "TC-ASM",
     "TB-ASM",
     "TC-MEAN",
-    "h4/h1",
-    "h4",
-    "h5",
-    "h1/t1",
-    "h3/h1",
-    "t4",
-    "w2/t",
-    "t1/t",
-    "t5",
-    "w1/t",
     "lipcolor-R",
     "GLCM-idm_2",
     "GLCM-idm_3",
@@ -122,15 +114,31 @@
     "GLCM-asm_0",
     "GLCM-idm_0",
     "GLCM-con_3",
-    "GLCM-idm_1"
+    "GLCM-idm_1",
+    "h4/h1",
+    "h4",
+    "h5",
+    "h1/t1",
+    "h3/h1",
+    "t4",
+    "w2/t",
+    "t1/t",
+    "t5",
+    "w1/t"
   ],
-  "n_features": 121,
+  "n_features": 123,
   "risk_thresholds": {
-    "low": 0.4,
-    "high": 0.8
+    "low": 0.217,
+    "high": 0.725
   },
-  "calibration_method": "isotonic",
+  "risk_labels": {
+    "low-risk": "Low Risk",
+    "intermediate-risk": "Intermediate Risk",
+    "high-risk": "High Risk"
+  },
+  "calibration_method": "platt_oof",
+  "platt_intercept": -0.38359071133890216,
+  "platt_slope": 0.7082933639452184,
   "training_samples": 1264,
-  "random_seed": 42,
-  "feature_importance": null
+  "random_seed": 42
 }

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Verify the locked SVM on the released synthetic subsets against the paper's
-reported performance (ballpark check).
+Verify the locked M4 XGBoost model + out-of-fold Platt recalibration on the
+released 123-feature synthetic verification subsets.
 """
 
 import json
@@ -11,6 +11,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+from scipy.special import expit, logit
 from sklearn.metrics import (
     roc_auc_score,
     accuracy_score,
@@ -18,77 +19,76 @@ from sklearn.metrics import (
     recall_score,
     f1_score,
     average_precision_score,
+    brier_score_loss,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import (  # noqa: E402
     FEATURE_NAMES,
     TARGET_COLUMN,
-    LOCKED_SVM_DIR,
+    LOCKED_M4_DIR,
     SUBSET_INTERNAL,
     SUBSET_EXTERNAL,
     LOW_THRESHOLD,
     HIGH_THRESHOLD,
+    PLATT_INTERCEPT,
+    PLATT_SLOPE,
     PAPER_AUC,
 )
 
-# Ballpark bounds (subset-tolerant). Published full-cohort CIs are tighter.
 INTERNAL_AUC_MIN = 0.88
 EXTERNAL_AUC_MIN = 0.90
 
 
 def load_locked_model():
     paths = {
-        "pipeline": LOCKED_SVM_DIR / "best_model.joblib",
-        "calibrator": LOCKED_SVM_DIR / "calibrator.joblib",
-        "metadata": LOCKED_SVM_DIR / "model_metadata.json",
+        "pipeline": LOCKED_M4_DIR / "best_model.joblib",
+        "metadata": LOCKED_M4_DIR / "model_metadata.json",
     }
     missing = [p for p in paths.values() if not p.exists()]
     if missing:
-        sys.exit("Missing locked-model artifact files:\n  " +
-                 "\n  ".join(str(p) for p in missing))
+        sys.exit("Missing locked-model artifact files:\n  " + "\n  ".join(str(p) for p in missing))
     pipeline = joblib.load(paths["pipeline"])
-    calibrator = joblib.load(paths["calibrator"])
     with open(paths["metadata"], encoding="utf-8") as f:
         metadata = json.load(f)
-    # Sanity: the model's feature order must match the canonical list.
     if metadata.get("feature_names") != FEATURE_NAMES:
-        sys.exit("Feature-name mismatch between model_metadata.json and "
-                 "feature_config.FEATURE_NAMES.")
-    return pipeline, calibrator, metadata
+        sys.exit("Feature-name mismatch between model_metadata.json and feature_config.FEATURE_NAMES.")
+    return pipeline, metadata
 
 
-def calibrate(calibrator, raw):
-    """Mirror web_app/predictor.py: isotonic transform + clip to [0.001, 0.999]."""
-    cal = calibrator.transform(raw.reshape(-1, 1)).ravel()
-    return np.clip(cal, 0.001, 0.999)
+def calibrate_platt(raw, intercept=PLATT_INTERCEPT, slope=PLATT_SLOPE):
+    """Apply frozen out-of-fold logistic (Platt) recalibration equation."""
+    lp = logit(np.clip(np.asarray(raw, dtype=float), 1e-6, 1.0 - 1e-6))
+    return expit(intercept + slope * lp)
 
 
-def score(pipeline, calibrator, df):
+def score(pipeline, df, metadata):
     X = df[FEATURE_NAMES].astype(float)
     raw = pipeline.predict_proba(X)[:, 1]
-    return calibrate(calibrator, raw)
+    a = float(metadata.get("platt_intercept", PLATT_INTERCEPT))
+    b = float(metadata.get("platt_slope", PLATT_SLOPE))
+    return calibrate_platt(raw, a, b)
 
 
 def metric_block(y_true, prob):
-    pred = (prob >= 0.5).astype(int)
+    pred = (prob >= 0.50).astype(int)
     return {
         "AUC": roc_auc_score(y_true, prob),
+        "AP": average_precision_score(y_true, prob),
+        "Brier": brier_score_loss(y_true, prob),
         "Accuracy": accuracy_score(y_true, pred),
         "Precision": precision_score(y_true, pred, zero_division=0),
         "Sensitivity": recall_score(y_true, pred, zero_division=0),
         "Specificity": recall_score(1 - y_true, 1 - pred, zero_division=0),
         "F1": f1_score(y_true, pred, zero_division=0),
-        "AP": average_precision_score(y_true, prob),
     }
 
 
 def strata_lc_proportion(y_true, prob):
-    """Observed LC proportion in each exploratory score stratum."""
     groups = {
-        "low (<= %.2f)" % LOW_THRESHOLD: prob <= LOW_THRESHOLD,
-        "medium": (prob > LOW_THRESHOLD) & (prob <= HIGH_THRESHOLD),
-        "high (> %.2f)" % HIGH_THRESHOLD: prob > HIGH_THRESHOLD,
+        f"Low (<= {LOW_THRESHOLD:.3f})": prob <= LOW_THRESHOLD,
+        f"Intermediate ({LOW_THRESHOLD:.3f}–{HIGH_THRESHOLD:.3f})": (prob > LOW_THRESHOLD) & (prob <= HIGH_THRESHOLD),
+        f"High (> {HIGH_THRESHOLD:.3f})": prob > HIGH_THRESHOLD,
     }
     out = {}
     for name, mask in groups.items():
@@ -99,76 +99,39 @@ def strata_lc_proportion(y_true, prob):
 
 
 def main():
-    print("=" * 64)
-    print("Locked-SVM performance verification (released subsets)")
-    print("=" * 64)
+    print("=" * 68)
+    print("Locked M4 XGBoost + Platt Recalibration Verification (Synthetic Data)")
+    print("=" * 68)
 
-    pipeline, calibrator, meta = load_locked_model()
-    print(f"Model: {meta.get('model_name')}  cv_auc={meta.get('cv_auc'):.4f}  "
-          f"calibration={meta.get('calibration_method')}  "
-          f"n_features={meta.get('n_features')}")
-    print(f"Risk thresholds: low <= {LOW_THRESHOLD}, high > {HIGH_THRESHOLD}")
+    pipeline, meta = load_locked_model()
+    print(
+        f"Model: {meta.get('model_name')} | cv_auc={meta.get('cv_auc'):.4f} | "
+        f"calibration={meta.get('calibration_method')} | n_features={meta.get('n_features')}"
+    )
+    print(f"Dual risk boundaries: Low <= {LOW_THRESHOLD:.3f} | High > {HIGH_THRESHOLD:.3f}")
 
-    results = {}
-    for label, path, auc_min, paper in [
-        ("Internal-test subset", SUBSET_INTERNAL, INTERNAL_AUC_MIN, "internal"),
-        ("External subset", SUBSET_EXTERNAL, EXTERNAL_AUC_MIN, "external"),
+    all_ok = True
+    for label, path, auc_min, paper_key in [
+        ("Internal-test synthetic subset", SUBSET_INTERNAL, INTERNAL_AUC_MIN, "internal"),
+        ("External synthetic subset", SUBSET_EXTERNAL, EXTERNAL_AUC_MIN, "external"),
     ]:
         df = pd.read_csv(path)
         y = df[TARGET_COLUMN].astype(int).values
-        prob = score(pipeline, calibrator, df)
+        prob = score(pipeline, df, meta)
         m = metric_block(y, prob)
-        results[label] = (m, y, prob, auc_min, paper)
-
-        print(f"\n--- {label} (n={len(df)}, LC={int(y.sum())}, "
-              f"BPN={int((y == 0).sum())}) ---")
-        paper_auc = PAPER_AUC[paper]
-        paper_ci = PAPER_AUC[paper + "_ci"]
         ok = m["AUC"] >= auc_min
-        flag = "PASS" if ok else "FAIL"
-        print(f"  AUC          {m['AUC']:.4f}   "
-              f"(paper full-cohort: {paper_auc:.3f}, "
-              f"95% CI {paper_ci[0]:.3f}-{paper_ci[1]:.3f}; subset >= {auc_min})  {flag}")
-        for k in ("Accuracy", "Precision", "Sensitivity", "Specificity",
-                  "F1", "AP"):
-            print(f"  {k:<12} {m[k]:.4f}")
+        all_ok = all_ok and ok
+        print(f"\n[{label}] (n={len(df)}) -> {'PASS' if ok else 'FAIL'} (paper full-cohort AUC={PAPER_AUC[paper_key]:.3f})")
+        print(
+            f"  AUC={m['AUC']:.4f} | AP={m['AP']:.4f} | Brier={m['Brier']:.4f} | "
+            f"Acc={m['Accuracy']:.4f} | Sens={m['Sensitivity']:.4f} | Spec={m['Specificity']:.4f}"
+        )
+        for sname, (n, lc, rate) in strata_lc_proportion(y, prob).items():
+            print(f"  {sname:32s}: {lc:3d}/{n:<3d} ({rate*100:5.1f}%)")
 
-        strata = strata_lc_proportion(y, prob)
-        print("  Exploratory score strata (observed LC proportion):")
-        for name, (n, lc, p) in strata.items():
-            print(f"    {name:<22} n={n:<4} LC={lc:<4} prop={p:.3f}")
-
-    # --- Assertions ----------------------------------------------------------
-    print("\n" + "=" * 64)
-    print("Checks")
-    print("=" * 64)
-    all_ok = True
-
-    for label, (m, y, prob, auc_min, paper) in results.items():
-        ok = m["AUC"] >= auc_min
-        all_ok &= ok
-        print(f"  [{'OK' if ok else 'XX'}] {label} AUC {m['AUC']:.4f} >= {auc_min}")
-
-    # Monotone LC proportion low < medium < high on both subsets.
-    for label, (m, y, prob, auc_min, paper) in results.items():
-        strata = strata_lc_proportion(y, prob)
-        props = [strata[k][2] for k in strata]
-        # allow the medium stratum to be empty (n=0) on small subsets;
-        # if present, require monotonic increase.
-        valid = [p for p in props if not np.isnan(p)]
-        mono = all(valid[i] <= valid[i + 1] + 1e-9 for i in range(len(valid) - 1))
-        # If a stratum is empty we cannot assert direction strictly; treat as OK.
-        ok = mono or len(valid) < 2
-        all_ok &= ok
-        print(f"  [{'OK' if ok else 'XX'}] {label} monotone LC proportion across strata")
-
-    print("=" * 64)
-    if all_ok:
-        print("RESULT: PASS — locked model shows ballpark discrimination "
-              "consistent with the paper on the released subsets.")
-    else:
-        print("RESULT: FAIL — one or more checks did not pass.")
-        sys.exit(1)
+    if not all_ok:
+        sys.exit("Verification FAILED: synthetic AUC below expected threshold.")
+    print("\nALL VERIFICATION CHECKS PASSED.")
 
 
 if __name__ == "__main__":

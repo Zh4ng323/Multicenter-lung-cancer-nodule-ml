@@ -917,12 +917,17 @@ def _find_model(selected_label):
 
 
 def _find_lightgbm_model():
-    """Find the LightGBM model in saved_models (case-insensitive). Returns item or None."""
-    for item in scan_model_dirs():
+    """Find a native-NaN tree model (XGBoost M4 preferred, or LightGBM) in saved_models."""
+    items = scan_model_dirs()
+    for item in items:
+        name = (item.get('model_name') or '').lower()
+        if 'xgboost' in name or 'm4' in name:
+            return item
+    for item in items:
         name = (item.get('model_name') or '').lower()
         if 'lightgbm' in name or 'lgbm' in name or 'lgb' in name:
             return item
-    return None
+    return items[0] if items else None
 
 
 def _auto_load_latest(predictor):
@@ -1571,12 +1576,12 @@ def create_demo():
             {logo_html}
             <div class="brand-text">
               <h1>Lung Cancer Early Screening AI Warning System</h1>
-              <div class="sub">Multi-modal TCM Four-Diagnosis · Risk Stratification · SHAP Explainability</div>
+              <div class="sub">Standardised Tongue, Facial &amp; Radial Pulse Phenotypes · Platt Recalibrated · Tree SHAP</div>
             </div>
           </div>
           <div class="meta">
             Clinical Decision Support
-            <span class="badge">v1.0</span><br/>
+            <span class="badge">v2.0 · M4</span><br/>
             Reference Only
           </div>
         </div>
@@ -1853,7 +1858,7 @@ def create_demo():
                         return (
                             '<div style="background:#e74c3c; color:white; padding:8px; '
                             'border-radius:5px; text-align:center; font-size:14px;">'
-                            'Manual entry requires LightGBM model but none was found in saved_models.</div>',
+                            'Manual entry requires a locked tree model (XGBoost M4) in saved_models.</div>',
                             _PROB_PLACEHOLDER, "", None, None, "", empty_state,
                         )
                     if (predictor.model_dir != lgb_item['path']) or not predictor.is_loaded:

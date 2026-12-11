@@ -1,0 +1,6 @@
+{
+  "method": "platt_oof",
+  "intercept": -0.38359071133890216,
+  "slope": 0.7082933639452184,
+  "equation": "recalibrated_log_odds = intercept + slope * logit(clip(raw_prob, 1e-6, 1-1e-6))"
+}
